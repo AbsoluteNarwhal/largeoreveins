@@ -5,6 +5,7 @@ import com.absolutenarwhal.largeoreveins.veindata.OreVeinConfig;
 import com.absolutenarwhal.largeoreveins.veindata.OreVeinConfigLoader;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
+import net.minecraft.core.QuartPos;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
@@ -70,62 +71,53 @@ public class OreVeinGenerator {
     }
 
     private static void processChunk(ChunkPos pos, ResourceLocation dimension, ServerLevel level) {
-        List<OreVeinConfig> candidates = OreVeinConfigLoader.getVeinsForDimension(dimension)
-                .stream()
-                .filter(OreVeinConfig::enabled)
-                .toList();
+        List<OreVeinConfig> candidates = OreVeinConfigLoader.getVeinsForDimension(dimension);
 
-        if (candidates.isEmpty()) {
-            PENDING.add(Map.entry(dimension, pos));
+        if (OreVeinConfigLoader.getAllVeins().isEmpty()) {
+            PENDING.add(Map.entry(dimension, pos)); // configs not loaded yet
             return;
         }
-
-        BlockPos centre = pos.getMiddleBlockPosition(level.getSeaLevel());
-        Holder<Biome> biome = level.getBiome(centre);
-
-        for (int dx = -VEIN_CHUNK_RADIUS; dx <= VEIN_CHUNK_RADIUS; dx++) {
-            for (int dz = -VEIN_CHUNK_RADIUS; dz <= VEIN_CHUNK_RADIUS; dz++) {
-                rollChunkIfNeeded(new ChunkPos(pos.x + dx, pos.z + dz), dimension, level, candidates, biome);
-            }
-        }
+        if (candidates.isEmpty()) return; // skip for this dimension
 
         LevelChunk chunk = level.getChunk(pos.x, pos.z);
-        Map<Long, VeinOrigin> origins = VEIN_ORIGINS.getOrDefault(dimension, Collections.emptyMap());
 
         for (int dx = -VEIN_CHUNK_RADIUS; dx <= VEIN_CHUNK_RADIUS; dx++) {
             for (int dz = -VEIN_CHUNK_RADIUS; dz <= VEIN_CHUNK_RADIUS; dz++) {
-                ChunkPos nearbyPos = new ChunkPos(pos.x + dx, pos.z + dz);
-                VeinOrigin origin = origins.get(nearbyPos.toLong());
-                if (origin == null) continue;
+                ChunkPos originPos = new ChunkPos(pos.x + dx, pos.z + dz);
+
+                Optional<VeinOrigin> maybeOrigin = originFor(originPos, dimension, level, candidates);
+                if (maybeOrigin.isEmpty()) continue;
+                VeinOrigin origin = maybeOrigin.get();
 
                 OreVeinConfig vein = OreVeinConfigLoader.getVein(origin.veinId()).orElse(null);
                 if (vein == null || !vein.enabled()) continue;
 
-                Random random = seededRandom(level.getSeed(), nearbyPos.x, nearbyPos.z, dimension);
+                Random random = seededRandom(level.getSeed(), originPos.x, originPos.z, dimension);
                 VeinPlacer.placeInChunk(vein, origin.origin(), chunk, random);
             }
         }
 
-        // mark as placed in chunk save data
         PlacedChunksSavedData.get(level).markPlaced(pos);
     }
 
-    private static void rollChunkIfNeeded(ChunkPos pos, ResourceLocation dimension, ServerLevel level, List<OreVeinConfig> candidates, Holder<Biome> biome) {
-        if (!ROLLED_CHUNKS.computeIfAbsent(dimension, k -> new HashSet<>()).add(pos.toLong())) return;
+    private static Optional<VeinOrigin> originFor(ChunkPos pos, ResourceLocation dim,
+                                                  ServerLevel level, List<OreVeinConfig> candidates) {
+        Holder<Biome> biome = level.getChunkSource().getGenerator().getBiomeSource()
+                .getNoiseBiome(QuartPos.fromBlock(pos.getMiddleBlockX()),
+                        QuartPos.fromBlock(level.getSeaLevel()),
+                        QuartPos.fromBlock(pos.getMiddleBlockZ()),
+                        level.getChunkSource().randomState().sampler());
+        Random random = seededRandom(level.getSeed(), pos.x, pos.z, dim);
 
-        Random random = seededRandom(level.getSeed(), pos.x, pos.z, dimension);
-        if (random.nextInt(Config.CHUNKS_PER_VEIN.getAsInt()) != 0) return;
-
+        if (random.nextInt(Config.CHUNKS_PER_VEIN.getAsInt()) != 0) return Optional.empty();
         OreVeinConfig selected = selectWeighted(candidates, random, biome, level);
-        if (selected == null) return;
+        if (selected == null) return Optional.empty();
 
         int x = pos.getMinBlockX() + random.nextInt(16);
         int z = pos.getMinBlockZ() + random.nextInt(16);
         int y = selected.minY() + random.nextInt(Math.max(1, selected.maxY() - selected.minY()));
 
-        VEIN_ORIGINS
-            .computeIfAbsent(dimension, k -> new HashMap<>())
-            .put(pos.toLong(), new VeinOrigin(selected.id(), new BlockPos(x, y, z)));
+        return Optional.of(new VeinOrigin(selected.id(), new BlockPos(x, y, z)));
     }
 
     private static OreVeinConfig selectWeighted(List<OreVeinConfig> candidates, Random random, Holder<Biome> biome, ServerLevel level) {
